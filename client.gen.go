@@ -231,6 +231,27 @@ func (e NewCategoryGoalFrequency) Valid() bool {
 	}
 }
 
+// Defines values for PayeeCategorization.
+const (
+	Fixed   PayeeCategorization = "fixed"
+	History PayeeCategorization = "history"
+	None    PayeeCategorization = "none"
+)
+
+// Valid indicates whether the value is a known member of the PayeeCategorization enum.
+func (e PayeeCategorization) Valid() bool {
+	switch e {
+	case Fixed:
+		return true
+	case History:
+		return true
+	case None:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SaveAccountType.
 const (
 	SaveAccountTypeCash           SaveAccountType = "cash"
@@ -1634,14 +1655,26 @@ type PatchTransactionsWrapper struct {
 
 // Payee defines model for Payee.
 type Payee struct {
+	// Categorization How new transactions for this payee are categorized.  "history" uses the category from the payee's recent transactions, "fixed" always uses the category chosen for the payee, and "none" leaves them uncategorized.
+	Categorization PayeeCategorization `json:"categorization"`
+
+	// DefaultCategoryID The category new transactions for this payee are assigned, or null if they are not auto-categorized.  It can change without the payee being included in a delta request, for example when that category is hidden or deleted.
+	DefaultCategoryID openapi_types.UUID `json:"default_category_id"`
+
 	// Deleted Whether or not the payee has been deleted.  Deleted payees will only be included in delta requests.
-	Deleted bool               `json:"deleted"`
-	ID      openapi_types.UUID `json:"id"`
-	Name    string             `json:"name"`
+	Deleted bool `json:"deleted"`
+
+	// Hidden Whether or not the payee is hidden.  Hidden payees are not suggested when entering transactions.
+	Hidden bool               `json:"hidden"`
+	ID     openapi_types.UUID `json:"id"`
+	Name   string             `json:"name"`
 
 	// TransferAccountID If a transfer payee, the `account_id` to which this payee transfers to
 	TransferAccountID string `json:"transfer_account_id,omitempty,omitzero"`
 }
+
+// PayeeCategorization How new transactions for this payee are categorized.  "history" uses the category from the payee's recent transactions, "fixed" always uses the category chosen for the payee, and "none" leaves them uncategorized.
+type PayeeCategorization string
 
 // PayeeLocation defines model for PayeeLocation.
 type PayeeLocation struct {
@@ -1789,7 +1822,7 @@ type PostCategoryWrapper struct {
 
 // PostPayee defines model for PostPayee.
 type PostPayee struct {
-	// Name The name of the payee.
+	// Name The name of the payee.  It must not match another payee's name, ignoring case, or start with "Transfer : ", "Starting Balance", "Manual Balance Adjustment" or "Reconciliation Balance Adjustment".
 	Name string `json:"name"`
 }
 
@@ -1891,7 +1924,16 @@ type SaveMonthCategory struct {
 
 // SavePayee defines model for SavePayee.
 type SavePayee struct {
-	// Name The name of the payee.
+	// Categorization How new transactions for this payee are categorized.  "history" uses the category from the payee's recent transactions, "fixed" always uses the category chosen for the payee, and "none" leaves them uncategorized.
+	Categorization PayeeCategorization `json:"categorization,omitempty,omitzero"`
+
+	// DefaultCategoryID The category to always use.  Only used when categorization is "fixed", and required then unless the payee already has one.  It must be Ready to Assign or a visible category that is not a credit card payment category.
+	DefaultCategoryID openapi_types.UUID `json:"default_category_id,omitempty,omitzero"`
+
+	// Hidden Whether or not the payee is hidden.  Transfer payees cannot be hidden.
+	Hidden bool `json:"hidden,omitempty,omitzero"`
+
+	// Name The name of the payee.  It must not match another payee's name, ignoring case, or start with "Transfer : ", "Starting Balance", "Manual Balance Adjustment" or "Reconciliation Balance Adjustment". Transfer payees cannot be renamed.
 	Name string `json:"name,omitempty,omitzero"`
 }
 
@@ -2593,6 +2635,12 @@ type GetPayeesParams struct {
 	LastKnowledgeOfServer int64 `form:"last_knowledge_of_server,omitempty" json:"last_knowledge_of_server,omitempty,omitzero"`
 }
 
+// DeletePayeeParams defines parameters for DeletePayee.
+type DeletePayeeParams struct {
+	// ReplacementPayeeID The id of the payee to move the deleted payee's transactions to.  It cannot be a transfer payee.
+	ReplacementPayeeID openapi_types.UUID `form:"replacement_payee_id,omitempty" json:"replacement_payee_id,omitempty,omitzero"`
+}
+
 // GetTransactionsByPayeeParams defines parameters for GetTransactionsByPayee.
 type GetTransactionsByPayeeParams struct {
 	// SinceDate If specified, only transactions on or after this date will be included.  The date should be ISO formatted (e.g. 2016-12-30). Defaults to one year ago when not specified.
@@ -2998,6 +3046,13 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /plans/{plan_id}/payees (the `CreatePayee` operationId).
 	CreatePayee(ctx context.Context, planID string, body CreatePayeeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// DeletePayee Delete a payee
+	//
+	// Deletes a payee.  Its transactions, scheduled transactions, rename rules and locations move to the replacement payee, or, without one, are left with no payee and its rename rules and locations are deleted.  Transfer payees and the Starting Balance and balance adjustment payees cannot be deleted.
+	//
+	// Corresponds with DELETE /plans/{plan_id}/payees/{payee_id} (the `DeletePayee` operationId).
+	DeletePayee(ctx context.Context, planID string, payeeID string, params *DeletePayeeParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetPayeeByID Get a payee
 	//
@@ -3761,6 +3816,23 @@ func (c *Client) CreatePayeeWithBody(ctx context.Context, planID string, content
 // Corresponds with POST /plans/{plan_id}/payees (the `CreatePayee` operationId).
 func (c *Client) CreatePayee(ctx context.Context, planID string, body CreatePayeeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCreatePayeeRequest(c.Server, planID, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// DeletePayee Delete a payee
+//
+// Deletes a payee.  Its transactions, scheduled transactions, rename rules and locations move to the replacement payee, or, without one, are left with no payee and its rename rules and locations are deleted.  Transfer payees and the Starting Balance and balance adjustment payees cannot be deleted.
+//
+// Corresponds with DELETE /plans/{plan_id}/payees/{payee_id} (the `DeletePayee` operationId).
+func (c *Client) DeletePayee(ctx context.Context, planID string, payeeID string, params *DeletePayeeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewDeletePayeeRequest(c.Server, planID, payeeID, params)
 	if err != nil {
 		return nil, err
 	}
@@ -5552,6 +5624,70 @@ func NewCreatePayeeRequestWithBody(server string, planID string, contentType str
 	return req, nil
 }
 
+// NewDeletePayeeRequest constructs an http.Request for the DeletePayee method
+func NewDeletePayeeRequest(server string, planID string, payeeID string, params *DeletePayeeParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "plan_id", planID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "payee_id", payeeID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/plans/%s/payees/%s", pathParam0, pathParam1)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "replacement_payee_id", params.ReplacementPayeeID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: "uuid"}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewGetPayeeByIDRequest constructs an http.Request for the GetPayeeByID method
 func NewGetPayeeByIDRequest(server string, planID string, payeeID string) (*http.Request, error) {
 	var err error
@@ -6754,6 +6890,15 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /plans/{plan_id}/payees (the `CreatePayee` operationId).
 	CreatePayeeWithResponse(ctx context.Context, planID string, body CreatePayeeJSONRequestBody, reqEditors ...RequestEditorFn) (*CreatePayeeResponse, error)
+
+	// DeletePayeeWithResponse Delete a payee
+	//
+	// Deletes a payee.  Its transactions, scheduled transactions, rename rules and locations move to the replacement payee, or, without one, are left with no payee and its rename rules and locations are deleted.  Transfer payees and the Starting Balance and balance adjustment payees cannot be deleted.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /plans/{plan_id}/payees/{payee_id} (the `DeletePayee` operationId).
+	DeletePayeeWithResponse(ctx context.Context, planID string, payeeID string, params *DeletePayeeParams, reqEditors ...RequestEditorFn) (*DeletePayeeResponse, error)
 
 	// GetPayeeByIDWithResponse Get a payee
 	//
@@ -8218,6 +8363,61 @@ func (r CreatePayeeResponse) ContentType() string {
 	return ""
 }
 
+type DeletePayeeResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *SavePayeeResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *ErrorResponse
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *ErrorResponse
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r DeletePayeeResponse) GetJSON200() *SavePayeeResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r DeletePayeeResponse) GetJSON400() *ErrorResponse {
+	return r.JSON400
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r DeletePayeeResponse) GetJSON404() *ErrorResponse {
+	return r.JSON404
+}
+
+// GetBody returns the raw response body bytes
+func (r DeletePayeeResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r DeletePayeeResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r DeletePayeeResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r DeletePayeeResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetPayeeByIDResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -9576,6 +9776,21 @@ func (c *ClientWithResponses) CreatePayeeWithResponse(ctx context.Context, planI
 	return ParseCreatePayeeResponse(rsp)
 }
 
+// DeletePayeeWithResponse Delete a payee
+//
+// Deletes a payee.  Its transactions, scheduled transactions, rename rules and locations move to the replacement payee, or, without one, are left with no payee and its rename rules and locations are deleted.  Transfer payees and the Starting Balance and balance adjustment payees cannot be deleted.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /plans/{plan_id}/payees/{payee_id} (the `DeletePayee` operationId).
+func (c *ClientWithResponses) DeletePayeeWithResponse(ctx context.Context, planID string, payeeID string, params *DeletePayeeParams, reqEditors ...RequestEditorFn) (*DeletePayeeResponse, error) {
+	rsp, err := c.DeletePayee(ctx, planID, payeeID, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseDeletePayeeResponse(rsp)
+}
+
 // GetPayeeByIDWithResponse Get a payee
 //
 // Returns a single payee.
@@ -10786,6 +11001,46 @@ func ParseCreatePayeeResponse(rsp *http.Response) (*CreatePayeeResponse, error) 
 			return nil, err
 		}
 		response.JSON400 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseDeletePayeeResponse parses an HTTP response from a DeletePayeeWithResponse call
+func ParseDeletePayeeResponse(rsp *http.Response) (*DeletePayeeResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &DeletePayeeResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest SavePayeeResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	}
 
